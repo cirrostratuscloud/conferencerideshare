@@ -1,0 +1,14 @@
+# Infrastructure (OpenTofu) is kept out of this repo
+infra/
+*.tf
+*.tfvars
+*.tfstate*
+.terraform/
+.terraform.lock.hcl
+.build/
+
+# Generated at deploy time
+web/config.json
+
+.DS_Store
+node_modules/
