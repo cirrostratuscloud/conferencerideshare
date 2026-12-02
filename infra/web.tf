@@ -42,6 +42,7 @@ resource "aws_s3_object" "config" {
     clientId   = aws_cognito_user_pool_client.web.id
     region     = data.aws_region.current.region
     mapKey     = data.external.location_key.result.key
+    providers  = local.social_providers
     authDomain = "${aws_cognito_user_pool_domain.main.domain}.auth.${data.aws_region.current.region}.amazoncognito.com"
   })
 }
@@ -59,6 +60,27 @@ resource "aws_cloudfront_cache_policy" "web" {
   min_ttl     = 0
   default_ttl = 60
   max_ttl     = 300
+
+  parameters_in_cache_key_and_forwarded_to_origin {
+    enable_accept_encoding_gzip   = true
+    enable_accept_encoding_brotli = true
+    cookies_config {
+      cookie_behavior = "none"
+    }
+    headers_config {
+      header_behavior = "none"
+    }
+    query_strings_config {
+      query_string_behavior = "none"
+    }
+  }
+}
+
+resource "aws_cloudfront_cache_policy" "public_api" {
+  name        = "conferencerideshare-public-api"
+  min_ttl     = 0
+  default_ttl = 30
+  max_ttl     = 60
 
   parameters_in_cache_key_and_forwarded_to_origin {
     enable_accept_encoding_gzip   = true
@@ -117,6 +139,16 @@ resource "aws_cloudfront_distribution" "site" {
     cached_methods         = ["GET", "HEAD"]
     compress               = true
     cache_policy_id        = aws_cloudfront_cache_policy.web.id
+  }
+
+  ordered_cache_behavior {
+    path_pattern           = "/api/public/*"
+    target_origin_id       = "api"
+    viewer_protocol_policy = "https-only"
+    allowed_methods        = ["GET", "HEAD"]
+    cached_methods         = ["GET", "HEAD"]
+    compress               = true
+    cache_policy_id        = aws_cloudfront_cache_policy.public_api.id
   }
 
   ordered_cache_behavior {

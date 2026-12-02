@@ -9,6 +9,16 @@ import {
   BatchWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
+import {
+  CognitoIdentityProviderClient,
+  ListUsersCommand,
+  ListUsersInGroupCommand,
+  AdminAddUserToGroupCommand,
+  AdminRemoveUserFromGroupCommand,
+  AdminDisableUserCommand,
+  AdminEnableUserCommand,
+  AdminUserGlobalSignOutCommand,
+} from "@aws-sdk/client-cognito-identity-provider";
 import { randomUUID } from "node:crypto";
 
 const TABLE = process.env.TABLE_NAME;
@@ -17,6 +27,8 @@ const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
 });
 
 const ses = new SESv2Client({});
+const cognito = new CognitoIdentityProviderClient({});
+const USER_POOL_ID = process.env.USER_POOL_ID;
 const FROM_EMAIL = process.env.FROM_EMAIL;
 const SITE_URL = process.env.SITE_URL;
 
@@ -424,6 +436,51 @@ async function leaveRide({ user, params }) {
   return json(200, { ok: true });
 }
 
+// ---------- public (no sign-in) ----------
+// Teaser for signed-out visitors: active events, common places and open rides with
+// their real pickup/drop-off locations (so people recognise their own hotel).
+// No names, contacts or notes.
+async function publicOverview() {
+  const events = (await queryAll("EVENTS", "EVENT#")).filter((e) => e.active);
+  const nowMs = Date.now();
+  const out = [];
+  for (const e of events) {
+    const [places, rides] = await Promise.all([
+      queryAll(`EVENT#${e.id}`, "PLACE#"),
+      queryAll(`EVENT#${e.id}`, "RIDE#"),
+    ]);
+    const anon = (p) => ({ placeId: p.placeId, label: p.label, lat: p.lat, lon: p.lon });
+    const open = rides
+      .filter((r) => expiresAt(r) > nowMs && (r.type !== "offer" || r.seatsLeft > 0))
+      .map((r) => ({
+        id: r.id,
+        type: r.type,
+        mode: r.mode,
+        departAt: r.departAt,
+        createdAt: r.createdAt,
+        expiresAt: new Date(expiresAt(r)).toISOString(),
+        origin: anon(r.origin),
+        destination: anon(r.destination),
+        seats: r.seats,
+        seatsLeft: r.seatsLeft,
+        party: r.party,
+      }))
+      .sort((a, b) => a.departAt.localeCompare(b.departAt));
+    out.push({
+      event: publicEvent(e),
+      places: places
+        .map((p) => ({ id: p.id, name: p.name, address: p.address, kind: p.kind, lat: p.lat, lon: p.lon }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+      rides: open,
+    });
+  }
+  return {
+    statusCode: 200,
+    headers: { "content-type": "application/json", "cache-control": "public, max-age=30" },
+    body: JSON.stringify(out),
+  };
+}
+
 // ---------- email notifications ----------
 // Plain text only, so user-provided text cannot inject markup. Failures are logged and
 // never fail the request: the join/cancel itself already succeeded.
@@ -560,10 +617,101 @@ async function adminDeletePlace({ params }) {
   return json(200, { ok: true });
 }
 
+// ---------- admin: users ----------
+
+async function cognitoAll(Command, input, key) {
+  const out = [];
+  let NextToken;
+  do {
+    const r = await cognito.send(new Command({ UserPoolId: USER_POOL_ID, ...input, NextToken }));
+    out.push(...(r[key] ?? []));
+    NextToken = r.NextToken;
+  } while (NextToken);
+  return out;
+}
+
+async function cognitoAllPaged(input) {
+  // ListUsers uses PaginationToken instead of NextToken.
+  const out = [];
+  let PaginationToken;
+  do {
+    const r = await cognito.send(new ListUsersCommand({ UserPoolId: USER_POOL_ID, ...input, PaginationToken }));
+    out.push(...(r.Users ?? []));
+    PaginationToken = r.PaginationToken;
+  } while (PaginationToken);
+  return out;
+}
+
+async function adminListUsers({ query }) {
+  const [users, admins] = await Promise.all([
+    cognitoAllPaged({}),
+    cognitoAll(ListUsersInGroupCommand, { GroupName: "admin" }, "Users"),
+  ]);
+  const adminSet = new Set(admins.map((u) => u.Username));
+
+  // Activity in the selected event: active posts and joined rides per user.
+  const posts = new Map();
+  const joined = new Map();
+  if (query.event && SLUG.test(query.event)) {
+    const nowMs = Date.now();
+    const [rides, joins] = await Promise.all([
+      queryAll(`EVENT#${query.event}`, "RIDE#"),
+      queryAll(`EVENT#${query.event}`, "JOIN#"),
+    ]);
+    for (const r of rides) if (expiresAt(r) > nowMs) posts.set(r.userId, (posts.get(r.userId) ?? 0) + 1);
+    for (const j of joins) joined.set(j.userId, (joined.get(j.userId) ?? 0) + 1);
+  }
+
+  const attr = (u, n) => (u.Attributes ?? []).find((a) => a.Name === n)?.Value;
+  const out = users.map((u) => {
+    const sub = attr(u, "sub") ?? u.Username;
+    return {
+      id: u.Username,
+      email: attr(u, "email"),
+      emailVerified: attr(u, "email_verified") === "true",
+      status: u.UserStatus,
+      enabled: u.Enabled,
+      createdAt: u.UserCreateDate,
+      lastModified: u.UserLastModifiedDate,
+      admin: adminSet.has(u.Username),
+      activePosts: posts.get(sub) ?? 0,
+      joinedRides: joined.get(sub) ?? 0,
+    };
+  });
+  out.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return json(200, out);
+}
+
+async function adminUserAction({ user, params }, action) {
+  const target = params[0];
+  if (target === user.id) throw bad("You cannot change your own account here");
+  const base = { UserPoolId: USER_POOL_ID, Username: target };
+  try {
+    if (action === "grant") await cognito.send(new AdminAddUserToGroupCommand({ ...base, GroupName: "admin" }));
+    if (action === "revoke") await cognito.send(new AdminRemoveUserFromGroupCommand({ ...base, GroupName: "admin" }));
+    if (action === "disable") {
+      await cognito.send(new AdminDisableUserCommand(base));
+      // Revoke refresh tokens so the user is out within the 1h ID token lifetime.
+      await cognito.send(new AdminUserGlobalSignOutCommand(base)).catch(() => {});
+    }
+    if (action === "enable") await cognito.send(new AdminEnableUserCommand(base));
+  } catch (e) {
+    if (e.name === "UserNotFoundException") throw new HttpError(404, "user not found");
+    throw e;
+  }
+  return json(200, { ok: true });
+}
+
 // ---------- router ----------
 
 const E = "([a-z0-9-]+)";
 const ID = "([A-Za-z0-9-]+)";
+const publicRoutes = [["GET", "^/api/public/overview$", publicOverview]].map(([method, re, fn]) => ({
+  method,
+  re: new RegExp(re),
+  fn,
+}));
+
 const routes = [
   ["GET", `^/api/events$`, listEvents],
   ["GET", `^/api/events/${E}/places$`, listPlaces],
@@ -577,6 +725,11 @@ const routes = [
   ["PUT", `^/api/admin/events/${E}$`, adminUpdateEvent, true],
   ["POST", `^/api/admin/events/${E}/places$`, adminAddPlace, true],
   ["DELETE", `^/api/admin/events/${E}/places/${ID}$`, adminDeletePlace, true],
+  ["GET", `^/api/admin/users$`, adminListUsers, true],
+  ["POST", `^/api/admin/users/${ID}/admin$`, (c) => adminUserAction(c, "grant"), true],
+  ["DELETE", `^/api/admin/users/${ID}/admin$`, (c) => adminUserAction(c, "revoke"), true],
+  ["POST", `^/api/admin/users/${ID}/disable$`, (c) => adminUserAction(c, "disable"), true],
+  ["POST", `^/api/admin/users/${ID}/enable$`, (c) => adminUserAction(c, "enable"), true],
 ].map(([method, re, fn, admin]) => ({ method, re: new RegExp(re), fn, admin: !!admin }));
 
 // HTTP API JWT authorizers pass list claims as a string like "[admin other]".
@@ -588,7 +741,16 @@ function groupsOf(claims) {
 
 export const handler = async (event) => {
   try {
-    const claims = event.requestContext.authorizer.jwt.claims;
+    const method = event.requestContext.http.method;
+    const path = event.rawPath;
+    if (path.startsWith("/api/public/")) {
+      const r = publicRoutes.find((x) => x.method === method && x.re.test(path));
+      if (!r) throw new HttpError(404, "not found");
+      return await r.fn();
+    }
+
+    const claims = event.requestContext.authorizer?.jwt?.claims;
+    if (!claims?.sub) throw new HttpError(401, "sign in required");
     const email = String(claims.email ?? "");
     const user = {
       id: claims.sub,
@@ -596,9 +758,6 @@ export const handler = async (event) => {
       email: claims.email_verified === "true" || claims.email_verified === true ? email : undefined,
       admin: groupsOf(claims).includes("admin"),
     };
-    const method = event.requestContext.http.method;
-    const path = event.rawPath;
-
     for (const r of routes) {
       if (r.method !== method) continue;
       const m = r.re.exec(path);

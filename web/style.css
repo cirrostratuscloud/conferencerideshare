@@ -45,3 +45,17 @@ footer a { color:var(--accent); }
 #toasts { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:1000; width:min(92vw,420px); display:flex; flex-direction:column; gap:8px; }
 .toast { background:#111827; color:#fff; padding:12px 14px; border-radius:10px; box-shadow:0 6px 20px rgba(0,0,0,.3); cursor:pointer; }
 .toast .muted { color:#cbd5e1; }
+.user-row { border-top:1px solid #eef0f3; padding:8px 0; }
+.signin button { display:block; width:100%; margin-top:8px; }
+button.social { background:#fff; font-weight:600; }
+button.social.SignInWithApple { background:#000; color:#fff; border-color:#000; }
+button.social.LoginWithAmazon { background:#ffd814; border-color:#fcd200; }
+.hero h2 { margin:0 0 4px; }
+.stats { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin:12px 0; }
+.stat { background:var(--bg); border-radius:10px; padding:10px; text-align:center; }
+.stat .num { font-size:24px; font-weight:700; }
+.stat .muted { font-size:12px; }
+.cta { gap:10px; }
+.cta .big { flex:1; padding:12px; font-size:17px; }
+@media (max-width:480px) { .stats { grid-template-columns:repeat(2,1fr); } }
+.brand { color:#fff; text-decoration:none; display:flex; align-items:center; gap:8px; }

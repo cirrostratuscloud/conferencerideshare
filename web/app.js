@@ -26,7 +26,8 @@ let tokens = JSON.parse(localStorage.getItem("tokens") || "null");
 const b64url = (buf) =>
   btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-async function login() {
+async function login(provider, afterTab) {
+  if (afterTab) sessionStorage.setItem("afterLogin", afterTab);
   const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
   sessionStorage.setItem("pkce", verifier);
   const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
@@ -39,6 +40,7 @@ async function login() {
       scope: "openid email profile",
       code_challenge: challenge,
       code_challenge_method: "S256",
+      ...(provider ? { identity_provider: provider } : {}),
     });
 }
 
@@ -419,6 +421,75 @@ function viewMine() {
   return h("div", {}, rides.length ? rides.map(rideCard) : h("p", { class: "muted" }, "You have no active posts or joined rides."));
 }
 
+// ---------- admin: users ----------
+const usersState = { list: null, q: "", loading: false, error: "" };
+
+async function loadUsers() {
+  usersState.loading = true;
+  try {
+    usersState.list = await api(`/admin/users?event=${encodeURIComponent(state.eventId || "")}`);
+    usersState.error = "";
+  } catch (e) {
+    usersState.error = e.message;
+  } finally {
+    usersState.loading = false;
+  }
+}
+
+function usersCard() {
+  if (!usersState.list && !usersState.loading && !usersState.error) loadUsers().then(render);
+  const me = claims().sub;
+  const msg = h("div", { class: "err" }, usersState.error);
+  const act = async (path, method, confirmText) => {
+    if (confirmText && !confirm(confirmText)) return;
+    try {
+      await api(path, { method });
+      await loadUsers();
+      render();
+    } catch (e) {
+      msg.textContent = e.message;
+    }
+  };
+  const search = h("input", { id: "user-search", placeholder: "Filter by email", value: usersState.q });
+  const listBox = h("div");
+  search.addEventListener("input", () => { usersState.q = search.value; fill(); });
+  const all = usersState.list || [];
+  const statusBadge = (u) => !u.enabled ? h("span", { class: "badge now" }, "disabled")
+    : u.status === "CONFIRMED" ? h("span", { class: "badge offer" }, "confirmed")
+    : h("span", { class: "badge" }, u.status.toLowerCase().replace(/_/g, " "));
+  const card = h("div", { class: "card" },
+    h("div", { class: "row" }, h("strong", { class: "grow" }, "Users"),
+      h("button", { onclick: () => { usersState.list = null; render(); } }, "Reload")),
+    usersState.list && h("div", { class: "muted" },
+      `${all.length} signed up · ${all.filter((u) => u.status === "CONFIRMED").length} confirmed · ${all.filter((u) => u.admin).length} admins · ${all.filter((u) => u.activePosts > 0).length} with active posts`),
+    search,
+    usersState.loading && !usersState.list ? h("p", { class: "muted" }, "Loading…") : null,
+    listBox,
+    msg);
+  fill();
+  return card;
+
+  function fill() {
+    const q = usersState.q.toLowerCase();
+    listBox.replaceChildren(...all.filter((u) => !q || (u.email || "").toLowerCase().includes(q)).map(userRow));
+  }
+  function userRow(u) {
+    return h("div", { class: "user-row" },
+      h("div", { class: "row" },
+        h("strong", { class: "grow" }, u.email || u.id, u.id === me ? " (you)" : ""),
+        u.admin && h("span", { class: "badge request" }, "admin"), statusBadge(u)),
+      h("div", { class: "muted" },
+        `Signed up ${fmtTime(new Date(u.createdAt))} · ${u.activePosts} active post${u.activePosts === 1 ? "" : "s"} · joined ${u.joinedRides} ride${u.joinedRides === 1 ? "" : "s"}`),
+      u.id !== me && h("div", { class: "row", style: "margin-top:6px" },
+        u.admin
+          ? h("button", { onclick: () => act(`/admin/users/${u.id}/admin`, "DELETE", `Remove admin from ${u.email}?`) }, "Remove admin")
+          : h("button", { onclick: () => act(`/admin/users/${u.id}/admin`, "POST", `Make ${u.email} an admin?`) }, "Make admin"),
+        u.enabled
+          ? h("button", { class: "danger", onclick: () => act(`/admin/users/${u.id}/disable`, "POST", `Disable ${u.email}? They are signed out and cannot sign in again.`) }, "Disable")
+          : h("button", { onclick: () => act(`/admin/users/${u.id}/enable`, "POST") }, "Enable")));
+  }
+}
+
 function viewAdmin() {
   const msg = h("div");
   const run = async (fn) => { msg.className = ""; msg.textContent = ""; try { await fn(); await refresh(); } catch (e) { msg.className = "err"; msg.textContent = e.message; } };
@@ -443,13 +514,14 @@ function viewAdmin() {
         h("button", { class: "danger", onclick: () => run(() => api(`/admin/events/${state.eventId}/places/${p.id}`, { method: "DELETE" })) }, "Remove"))),
       h("label", {}, "Add place"), pn, pa, pk,
       h("div", { style: "margin-top:8px" }, h("button", { class: "primary", onclick: () => run(() => api(`/admin/events/${state.eventId}/places`, { method: "POST", body: { name: pn.value, address: addr || (pa.get() || {}).label, kind: pk.value, ...pos } })) }, "Add place"))),
+    usersCard(),
     msg);
 }
 
 // ---------- shell ----------
 function render() {
   if (!tokens) {
-    app.replaceChildren(h("div", { class: "card" }, h("p", {}, "Share rides between hotels and the venue instead of every Uber carrying one person."), h("button", { class: "primary", onclick: login }, "Sign in / Sign up")));
+    renderLanding();
     return;
   }
   const ev = currentEvent();
@@ -510,6 +582,95 @@ function askNotificationPermission() {
   if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
 }
 
+// ---------- signed-out landing page ----------
+const landing = { data: null, error: "" };
+
+async function loadLanding() {
+  try {
+    const r = await fetch("/api/public/overview");
+    if (!r.ok) throw new Error();
+    landing.data = await r.json();
+    const first = landing.data[0];
+    if (first) {
+      state.events = [first.event];
+      state.eventId = first.event.id;
+      state.places = first.places;
+    }
+  } catch {
+    landing.error = "Could not load rides right now.";
+  }
+}
+
+function signInButtons(afterTab) {
+  const labels = { Google: "Continue with Google", SignInWithApple: "Continue with Apple", LoginWithAmazon: "Continue with Amazon" };
+  const providers = cfg.providers || [];
+  return h("div", { class: "signin" },
+    providers.map((p) => h("button", { class: `social ${p}`, onclick: () => login(p, afterTab) }, labels[p] || p)),
+    h("button", { class: "primary", onclick: () => login(undefined, afterTab) }, providers.length ? "Sign in with email" : "Sign in / Sign up"));
+}
+
+function publicRideCard(r) {
+  return h("div", { class: "card" },
+    h("div", { class: "row" }, h("span", { class: `badge ${r.type}` }, r.type === "offer" ? "Offering" : "Looking"), when(r),
+      h("span", { class: "grow" }),
+      r.type === "offer" ? h("span", { class: "muted" }, `${r.seatsLeft}/${r.seats} seats left`) : h("span", { class: "muted" }, `party of ${r.party}`)),
+    h("div", { class: "route" }, `${r.origin.label} → ${r.destination.label}`),
+    h("div", { class: "muted" }, `Posted ${ago(new Date(r.createdAt))}`),
+    h("div", { class: "row", style: "margin-top:8px" },
+      h("button", { class: "primary", onclick: () => login(undefined, "find") }, r.type === "offer" ? "Sign in to join" : "Sign in to offer a seat")));
+}
+
+function renderLanding() {
+  who.replaceChildren(h("button", { onclick: () => login(undefined, "find") }, "Sign in"));
+  if (!landing.data && !landing.error) {
+    app.replaceChildren(h("p", {}, "Loading…"));
+    loadLanding().then(renderLanding);
+    return;
+  }
+  const first = landing.data && landing.data[0];
+  const intro = h("p", {}, "Share the Uber/Lyft between hotels and the venue instead of every car carrying one person. Offer your empty seats or find a ride, leaving now, soon or later.");
+  if (!first) {
+    app.replaceChildren(h("div", { class: "card" }, intro, landing.error && h("p", { class: "err" }, landing.error), signInButtons()));
+    return;
+  }
+  const ev = first.event;
+  const rides = first.rides;
+  const offers = rides.filter((r) => r.type === "offer");
+  const requests = rides.filter((r) => r.type === "request");
+  const seats = offers.reduce((a, r) => a + r.seatsLeft, 0);
+  const soon = rides.filter((r) => new Date(r.departAt) - Date.now() < 3600000).length;
+  const dates = ev.startDate && ev.endDate
+    ? `${new Date(ev.startDate + "T12:00:00Z").toLocaleDateString([], { month: "short", day: "numeric" })} – ${new Date(ev.endDate + "T12:00:00Z").toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" })}`
+    : "";
+  const stat = (n, label) => h("div", { class: "stat" }, h("div", { class: "num" }, String(n)), h("div", { class: "muted" }, label));
+
+  const mapNode = mapElement();
+  setTimeout(() => {
+    if (!map) return;
+    map.resize();
+    const items = [];
+    for (const p of state.places) if (p.lat != null) items.push({ key: "p" + p.id, lat: p.lat, lon: p.lon, cls: "place", popup: h("div", {}, h("strong", {}, p.name), h("div", {}, p.address)) });
+    for (const r of rides) if (r.origin.lat != null) items.push({ key: "r" + r.id, lat: r.origin.lat, lon: r.origin.lon, cls: r.type, popup: h("div", {}, h("strong", {}, r.type === "offer" ? `Offering ${r.seatsLeft} seat(s)` : "Looking for a ride"), h("div", {}, `${r.origin.label} → ${r.destination.label}`), h("div", {}, fmtTime(new Date(r.departAt)))) });
+    showMarkers(items);
+  }, 0);
+
+  app.replaceChildren(...[
+    h("div", { class: "card hero" },
+      h("h2", {}, ev.name),
+      h("div", { class: "muted" }, [ev.city, dates].filter(Boolean).join(" · ")),
+      intro,
+      h("div", { class: "stats" }, stat(rides.length, "open rides"), stat(seats, "seats offered"), stat(requests.length, "people looking"), stat(soon, "leaving within 1h")),
+      h("div", { class: "row cta" },
+        h("button", { class: "primary big", onclick: () => login(undefined, "find") }, "Find a ride"),
+        h("button", { class: "big", onclick: () => login(undefined, "post") }, "Offer a ride"))),
+    mapNode,
+    h("h3", {}, rides.length ? "Open rides" : "No open rides yet. Be the first to post one!"),
+    ...rides.slice(0, 20).map(publicRideCard),
+    rides.length > 20 && h("p", { class: "muted" }, `…and ${rides.length - 20} more. Sign in to see them all.`),
+    h("div", { class: "card" }, h("strong", {}, "Sign in to find or offer a ride"), signInButtons("find")),
+  ].filter(Boolean));
+}
+
 // Tabs live in the URL hash so the admin panel has a link (#admin).
 const TABS = ["find", "post", "mine", "admin"];
 function go(tab) {
@@ -542,7 +703,24 @@ async function refresh() {
 
 async function main() {
   cfg = await (await fetch("/config.json", { cache: "no-store" })).json();
-  const code = new URLSearchParams(location.search).get("code");
+  const qs = new URLSearchParams(location.search);
+  // First social sign-in for an existing email account: the pre sign-up trigger links the
+  // accounts, but Cognito still rejects that one attempt ("Already found an entry for
+  // username Google_..."). Signing in again with the same provider then works.
+  const err = qs.get("error_description") || "";
+  const linked = /Already found an entry for username (\w+?)_/.exec(err);
+  if (linked && !sessionStorage.getItem("relinked")) {
+    sessionStorage.setItem("relinked", "1");
+    return login(linked[1]);
+  }
+  if (err) {
+    history.replaceState({}, "", "/");
+    sessionStorage.removeItem("relinked");
+    app.replaceChildren(h("div", { class: "card" }, h("p", { class: "err" }, "Sign-in failed: " + err), h("button", { class: "primary", onclick: () => login() }, "Try again")));
+    return;
+  }
+  sessionStorage.removeItem("relinked");
+  const code = qs.get("code");
   if (code) {
     try {
       saveTokens(await tokenRequest({ grant_type: "authorization_code", code, redirect_uri: location.origin + "/", code_verifier: sessionStorage.getItem("pkce") }));
@@ -550,6 +728,11 @@ async function main() {
     history.replaceState({}, "", "/");
   }
   if (!tokens) return render();
+  const after = sessionStorage.getItem("afterLogin");
+  if (after) {
+    sessionStorage.removeItem("afterLogin");
+    history.replaceState({}, "", "/#" + after);
+  }
   const c = claims();
   const t = location.hash.slice(1);
   state.tab = TABS.includes(t) ? t : "find";

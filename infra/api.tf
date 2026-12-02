@@ -46,6 +46,16 @@ resource "aws_iam_role_policy" "api" {
         Resource = aws_dynamodb_table.main.arn
       },
       {
+        Effect = "Allow"
+        Action = [
+          "cognito-idp:ListUsers", "cognito-idp:ListUsersInGroup",
+          "cognito-idp:AdminAddUserToGroup", "cognito-idp:AdminRemoveUserFromGroup",
+          "cognito-idp:AdminDisableUser", "cognito-idp:AdminEnableUser",
+          "cognito-idp:AdminUserGlobalSignOut",
+        ]
+        Resource = aws_cognito_user_pool.main.arn
+      },
+      {
         Effect   = "Allow"
         Action   = "ses:SendEmail"
         Resource = aws_sesv2_email_identity.main.arn
@@ -70,9 +80,10 @@ resource "aws_lambda_function" "api" {
 
   environment {
     variables = {
-      TABLE_NAME = aws_dynamodb_table.main.name
-      FROM_EMAIL = "Conference Rideshare <${local.notify_from_address}>"
-      SITE_URL   = "https://${var.domain_name}/"
+      TABLE_NAME   = aws_dynamodb_table.main.name
+      FROM_EMAIL   = "Conference Rideshare <${local.notify_from_address}>"
+      SITE_URL     = "https://${var.domain_name}/"
+      USER_POOL_ID = aws_cognito_user_pool.main.id
     }
   }
 
@@ -109,6 +120,14 @@ resource "aws_apigatewayv2_route" "api" {
   target             = "integrations/${aws_apigatewayv2_integration.lambda.id}"
   authorization_type = "JWT"
   authorizer_id      = aws_apigatewayv2_authorizer.cognito.id
+}
+
+# Signed-out landing page data. Read-only, anonymised, cached 30s at CloudFront.
+resource "aws_apigatewayv2_route" "public" {
+  api_id             = aws_apigatewayv2_api.api.id
+  route_key          = "GET /api/public/{proxy+}"
+  target             = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  authorization_type = "NONE"
 }
 
 resource "aws_apigatewayv2_stage" "default" {
