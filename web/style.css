@@ -35,3 +35,13 @@ input, select, textarea { font:inherit; width:100%; padding:8px; border:1px soli
 button.result { display:block; width:100%; text-align:left; margin-top:4px; font-size:14px; }
 footer { text-align:center; padding:20px 12px 28px; font-size:14px; color:var(--muted); }
 footer a { color:var(--accent); }
+.placefield { position:relative; }
+.suggest { position:absolute; left:0; right:0; z-index:10; background:#fff; border:1px solid #cbd5e1; border-radius:8px; margin-top:2px; max-height:320px; overflow:auto; box-shadow:0 4px 12px rgba(0,0,0,.12); }
+.suggest .opt { display:block; width:100%; text-align:left; border:0; border-bottom:1px solid #eef0f3; border-radius:0; padding:8px 10px; background:#fff; }
+.suggest .opt:hover { background:#f1f5f9; }
+.suggest .opt.common::before { content:"★ "; color:#f59e0b; }
+.suggest .opt .muted { font-size:13px; }
+#who a.hdr-link { color:#fff; }
+#toasts { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:1000; width:min(92vw,420px); display:flex; flex-direction:column; gap:8px; }
+.toast { background:#111827; color:#fff; padding:12px 14px; border-radius:10px; box-shadow:0 6px 20px rgba(0,0,0,.3); cursor:pointer; }
+.toast .muted { color:#cbd5e1; }

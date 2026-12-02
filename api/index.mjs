@@ -8,6 +8,7 @@ import {
   TransactWriteCommand,
   BatchWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
+import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import { randomUUID } from "node:crypto";
 
 const TABLE = process.env.TABLE_NAME;
@@ -15,7 +16,15 @@ const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
   marshallOptions: { removeUndefinedValues: true },
 });
 
-const GRACE_MS = 15 * 60 * 1000; // rides stay visible this long after departure time
+const ses = new SESv2Client({});
+const FROM_EMAIL = process.env.FROM_EMAIL;
+const SITE_URL = process.env.SITE_URL;
+
+// "Now" and "leaving soon" posts expire 1 hour after posting; scheduled rides 1 hour
+// after their departure time. Expired rides are hidden at once; DynamoDB TTL deletes
+// them later (TTL deletion can lag, so it is not what hides them).
+const EXPIRE_MS = 60 * 60 * 1000;
+const expiresAt = (r) => Date.parse(r.expiresAt ?? r.departAt) + (r.expiresAt ? 0 : EXPIRE_MS);
 const MAX_AHEAD_MS = 14 * 24 * 3600 * 1000;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -119,7 +128,11 @@ async function resolvePlace(eventId, p, name) {
       lon: r.Item.lon,
     };
   }
-  return { label: str(p.label, `${name} address`, { max: 150 }), ...coord(p.lat, p.lon) };
+  return {
+    label: str(p.label, `${name} address`, { max: 150 }),
+    address: str(p.address, `${name} address`, { max: 150, required: false }),
+    ...coord(p.lat, p.lon),
+  };
 }
 
 // ---------- public handlers ----------
@@ -154,7 +167,7 @@ async function listRides({ user, params, query }) {
     queryAll(`EVENT#${eventId}`, "RIDE#"),
     queryAll(`EVENT#${eventId}`, "JOIN#"),
   ]);
-  const cutoff = Date.now() - GRACE_MS;
+  const nowMs = Date.now();
   const joinsByRide = new Map();
   for (const j of joins) {
     if (!joinsByRide.has(j.rideId)) joinsByRide.set(j.rideId, []);
@@ -163,7 +176,7 @@ async function listRides({ user, params, query }) {
 
   const out = [];
   for (const r of rides) {
-    if (Date.parse(r.departAt) < cutoff) continue;
+    if (expiresAt(r) <= nowMs) continue;
     if (query.type && r.type !== query.type) continue;
     if (query.origin && r.origin.placeId !== query.origin) continue;
     if (query.destination && r.destination.placeId !== query.destination) continue;
@@ -178,6 +191,8 @@ async function listRides({ user, params, query }) {
       origin: r.origin,
       destination: r.destination,
       departAt: r.departAt,
+      createdAt: r.createdAt,
+      expiresAt: new Date(expiresAt(r)).toISOString(),
       mode: r.mode,
       seats: r.seats,
       seatsLeft: r.seatsLeft,
@@ -231,13 +246,19 @@ async function createRide({ user, params, body }) {
     destination,
     departAt: new Date(depart).toISOString(),
     mode: body.mode,
-    contact: str(body.contact, "contact", { max: 80 }),
+    timezone: ev.timezone,
+    contact: str(body.contact, "how to find you", { max: 80 }),
     notes: str(body.notes, "notes", { max: 300, required: false }),
     userId: user.id,
     userName: user.name,
+    userEmail: user.email,
     createdAt: new Date(now).toISOString(),
-    ttl: Math.floor(depart / 1000) + 24 * 3600,
   };
+  const expires = (body.mode === "scheduled" ? depart : now) + EXPIRE_MS;
+  Object.assign(item, {
+    expiresAt: new Date(expires).toISOString(),
+    ttl: Math.floor(expires / 1000),
+  });
   item.sk = `RIDE#${item.id}`;
   if (type === "offer") {
     item.seats = n;
@@ -267,14 +288,25 @@ async function deleteRide({ user, params }) {
       RequestItems: { [TABLE]: keys.map((Key) => ({ DeleteRequest: { Key } })) },
     }),
   );
+  await Promise.all(
+    joins.map((j) =>
+      sendEmail(
+        j.userEmail,
+        "A ride you joined was cancelled",
+        `${oneLine(ride.userName)} cancelled the ride ${rideSummary(ride)}.\n\n` +
+          `Find another ride: ${SITE_URL}#find\n`,
+      ),
+    ),
+  );
   return json(200, { ok: true });
 }
 
 async function joinRide({ user, params, body }) {
   const [eventId, rideId] = params;
   const ride = await getRide(eventId, rideId);
+  const contact = str(body.contact, "how to find you", { max: 80 });
   if (ride.type !== "offer") throw bad("only offers can be joined");
-  if (Date.parse(ride.departAt) < Date.now() - GRACE_MS) throw bad("ride already left");
+  if (expiresAt(ride) <= Date.now()) throw bad("this ride has expired");
   const pk = `EVENT#${eventId}`;
   try {
     await ddb.send(
@@ -298,7 +330,8 @@ async function joinRide({ user, params, body }) {
                 rideId,
                 userId: user.id,
                 userName: user.name,
-                contact: str(body.contact, "contact", { max: 80 }),
+                userEmail: user.email,
+                contact,
                 ttl: ride.ttl,
               },
               ConditionExpression: "attribute_not_exists(pk)",
@@ -312,6 +345,15 @@ async function joinRide({ user, params, body }) {
       throw new HttpError(409, "No seats left, already joined, or this is your own ride");
     throw e;
   }
+  const left = ride.seatsLeft - 1;
+  await sendEmail(
+    ride.userEmail,
+    `${user.name} joined your ride`,
+    `${oneLine(user.name)} joined your ride ${rideSummary(ride)}.\n\n` +
+      `How to find them: ${oneLine(contact)}\n` +
+      `Seats left: ${left} of ${ride.seats}\n\n` +
+      `${SITE_URL}#mine\n`,
+  );
   return json(200, { ok: true });
 }
 
@@ -346,6 +388,41 @@ async function leaveRide({ user, params }) {
     throw e;
   }
   return json(200, { ok: true });
+}
+
+// ---------- email notifications ----------
+// Plain text only, so user-provided text cannot inject markup. Failures are logged and
+// never fail the request: the join/cancel itself already succeeded.
+const oneLine = (v) => String(v ?? "").replace(/[\r\n]+/g, " ").slice(0, 150);
+
+function rideSummary(ride) {
+  const when = new Date(ride.departAt).toLocaleString("en-US", {
+    timeZone: ride.timezone || "America/Los_Angeles",
+    weekday: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return `${oneLine(ride.origin.label)} -> ${oneLine(ride.destination.label)}, ${when}`;
+}
+
+async function sendEmail(to, subject, text) {
+  if (!to || !FROM_EMAIL) return;
+  try {
+    await ses.send(
+      new SendEmailCommand({
+        FromEmailAddress: FROM_EMAIL,
+        Destination: { ToAddresses: [to] },
+        Content: {
+          Simple: {
+            Subject: { Data: oneLine(subject) },
+            Body: { Text: { Data: text } },
+          },
+        },
+      }),
+    );
+  } catch (e) {
+    console.error("email failed", e.name, e.message);
+  }
 }
 
 // ---------- admin handlers ----------
@@ -456,11 +533,19 @@ const routes = [
   ["DELETE", `^/api/events/${E}/rides/${ID}$`, deleteRide],
   ["POST", `^/api/events/${E}/rides/${ID}/join$`, joinRide],
   ["DELETE", `^/api/events/${E}/rides/${ID}/join$`, leaveRide],
+  ["GET", `^/api/admin/me$`, async () => json(200, { admin: true }), true],
   ["POST", `^/api/admin/events$`, adminCreateEvent, true],
   ["PUT", `^/api/admin/events/${E}$`, adminUpdateEvent, true],
   ["POST", `^/api/admin/events/${E}/places$`, adminAddPlace, true],
   ["DELETE", `^/api/admin/events/${E}/places/${ID}$`, adminDeletePlace, true],
 ].map(([method, re, fn, admin]) => ({ method, re: new RegExp(re), fn, admin: !!admin }));
+
+// HTTP API JWT authorizers pass list claims as a string like "[admin other]".
+function groupsOf(claims) {
+  const g = claims["cognito:groups"];
+  if (Array.isArray(g)) return g;
+  return String(g ?? "").replace(/^\[|\]$/g, "").split(/[\s,]+/).filter(Boolean);
+}
 
 export const handler = async (event) => {
   try {
@@ -469,7 +554,8 @@ export const handler = async (event) => {
     const user = {
       id: claims.sub,
       name: email.split("@")[0] || "someone",
-      admin: /\badmin\b/.test(String(claims["cognito:groups"] ?? "")),
+      email: claims.email_verified === "true" || claims.email_verified === true ? email : undefined,
+      admin: groupsOf(claims).includes("admin"),
     };
     const method = event.requestContext.http.method;
     const path = event.rawPath;

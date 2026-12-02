@@ -116,14 +116,24 @@ async function loadEventData() {
 }
 
 // ---------- formatting ----------
+function fmtTime(d) {
+  const today = new Date().toDateString() === d.toDateString();
+  return d.toLocaleString([], today ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+function ago(d) {
+  const m = Math.round((Date.now() - d) / 60000);
+  return m < 1 ? "just now" : m < 60 ? `${m} min ago` : fmtTime(d);
+}
+
 function when(r) {
   const d = new Date(r.departAt);
   const mins = Math.round((d - Date.now()) / 60000);
-  const abs = d.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
-  if (mins <= 1 && mins > -15) return h("span", { class: "badge now" }, "Leaving now");
-  if (mins > 1 && mins <= 60) return h("span", { class: "badge now" }, `In ${mins} min (${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })})`);
-  if (mins <= -15) return h("span", { class: "badge" }, `Left ${abs}`);
-  return h("span", { class: "badge" }, abs);
+  if (r.mode === "now") return h("span", { class: "badge now" }, "Leaving now");
+  if (r.mode === "in10") return h("span", { class: "badge now" }, mins > 0 ? `Leaving soon (~${mins} min)` : "Leaving soon");
+  if (mins > 0 && mins <= 60) return h("span", { class: "badge now" }, `In ${mins} min (${fmtTime(d)})`);
+  if (mins <= 0) return h("span", { class: "badge" }, `Left ${fmtTime(d)}`);
+  return h("span", { class: "badge" }, fmtTime(d));
 }
 const placeLabel = (p) => p.label + (p.address && p.address !== p.label ? ` (${p.address})` : "");
 
@@ -172,49 +182,105 @@ function showMarkers(items) {
   }
 }
 
-async function searchPlaces(q) {
+const PLACES_API = () => `https://places.geo.${cfg.region}.amazonaws.com/v2`;
+
+async function geo(path, body) {
+  const r = await fetch(`${PLACES_API()}/${path}?key=${cfg.mapKey}`, body
+    ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
+    : {});
+  if (!r.ok) throw new Error("location lookup failed");
+  return r.json();
+}
+
+// Any address, hotel, restaurant... near the event (like Uber's search).
+async function suggest(q) {
   const c = mapCenter();
-  const r = await fetch(`https://places.geo.${cfg.region}.amazonaws.com/v2/search-text?key=${cfg.mapKey}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ QueryText: q, MaxResults: 5, BiasPosition: [c.lon, c.lat] }),
-  });
-  if (!r.ok) return [];
-  const d = await r.json();
-  return (d.ResultItems || []).filter((x) => x.Position).map((x) => ({
+  const d = await geo("suggest", { QueryText: q, MaxResults: 6, BiasPosition: [c.lon, c.lat] });
+  return (d.ResultItems || []).filter((x) => x.Place && x.Place.PlaceId).map((x) => ({
+    placeRef: x.Place.PlaceId,
     title: x.Title,
-    label: (x.Address && x.Address.Label) || x.Title,
-    lon: x.Position[0],
-    lat: x.Position[1],
+    label: (x.Place.Address && x.Place.Address.Label) || x.Title,
   }));
 }
 
-// Text box with address search. get() returns {label, lat, lon}; coordinates only when a result was picked.
-function locationPicker({ placeholder = "Search address or place", onPick, hidden = false } = {}) {
+async function resolveSuggestion(x) {
+  const d = await geo(`place/${encodeURIComponent(x.placeRef)}`);
+  return { label: x.title, address: shortAddress(d.Address && d.Address.Label, x.title), lat: d.Position[1], lon: d.Position[0] };
+}
+
+async function currentLocation() {
+  const pos = await new Promise((ok, fail) => navigator.geolocation.getCurrentPosition(ok, fail, { enableHighAccuracy: true, timeout: 10000 }));
+  const lon = pos.coords.longitude, lat = pos.coords.latitude;
+  const d = await geo("reverse-geocode", { QueryPosition: [lon, lat], MaxResults: 1 }).catch(() => ({}));
+  const it = (d.ResultItems || [])[0];
+  const label = it ? shortAddress(it.Address && it.Address.Label, "") || it.Title : "My location";
+  return { label: label || "My location", lat, lon };
+}
+
+// "Flamingo Las Vegas, 3555 Las Vegas Blvd S, Las Vegas, NV 89109, United States" -> "3555 Las Vegas Blvd S, Las Vegas"
+function shortAddress(label, title) {
+  if (!label) return undefined;
+  let parts = label.split(", ").filter((p) => p !== "United States");
+  if (title && parts[0] === title) parts = parts.slice(1);
+  return parts.slice(0, 2).join(", ") || undefined;
+}
+
+// Search box over common places + any address. get() returns
+//   {placeId} for a common place, {label, address, lat, lon} for a search result,
+//   or {label} when the user typed text without picking anything.
+function placeField({ placeholder = "Hotel, venue or address", common = true, myLocation = false, onPick } = {}) {
   let picked = null;
-  let timer;
-  const list = h("div");
-  const input = h("input", { placeholder, class: hidden ? "hidden" : "" });
-  input.addEventListener("input", () => {
-    picked = null;
-    clearTimeout(timer);
-    list.replaceChildren();
-    const q = input.value.trim();
+  let timer, seq = 0;
+  const list = h("div", { class: "suggest hidden" });
+  const input = h("input", { placeholder, autocomplete: "off" });
+  const status = h("div", { class: "muted" });
+
+  const choose = async (fn) => {
+    list.classList.add("hidden");
+    status.textContent = "";
+    try {
+      picked = await fn();
+      input.value = picked.name || picked.label;
+      if (onPick) onPick(picked);
+    } catch (e) {
+      status.textContent = e.message || "Could not get that location";
+    }
+  };
+  const option = (main, sub, fn, cls = "") => h("button", { type: "button", class: `opt ${cls}`, onmousedown: (e) => e.preventDefault(), onclick: () => choose(fn) },
+    h("div", {}, main), sub && h("div", { class: "muted" }, sub));
+
+  const show = async () => {
+    const q = input.value.trim().toLowerCase();
+    const my = ++seq;
+    const items = [];
+    if (myLocation && !q && navigator.geolocation)
+      items.push(option("📍 Current location", null, async () => { status.textContent = "Locating…"; return currentLocation(); }, "loc"));
+    if (common)
+      for (const p of state.places.filter((p) => !q || p.name.toLowerCase().includes(q) || (p.address || "").toLowerCase().includes(q)).slice(0, q ? 4 : 30))
+        items.push(option(p.name, p.address, async () => ({ placeId: p.id, name: p.name, lat: p.lat, lon: p.lon }), "common"));
+    list.replaceChildren(...items);
+    list.classList.toggle("hidden", !items.length && q.length < 3);
     if (q.length < 3) return;
+    clearTimeout(timer);
     timer = setTimeout(async () => {
-      const res = await searchPlaces(q).catch(() => []);
-      list.replaceChildren(...res.map((x) => h("button", { class: "result", onclick: () => {
-        picked = x;
-        input.value = x.label;
-        list.replaceChildren();
-        if (onPick) onPick(x);
-      } }, x.label)));
-    }, 500);
-  });
-  const el = h("div", {}, input, list);
+      const res = await suggest(input.value.trim()).catch(() => []);
+      if (my !== seq) return; // a newer keystroke won
+      list.append(...res.map((x) => option(x.title, shortAddress(x.label, x.title), () => resolveSuggestion(x))));
+      if (!list.children.length) list.append(h("div", { class: "muted opt" }, "No matches"));
+      list.classList.remove("hidden");
+    }, 250);
+  };
+  input.addEventListener("input", () => { picked = null; show(); });
+  input.addEventListener("focus", show);
+  input.addEventListener("blur", () => setTimeout(() => list.classList.add("hidden"), 150));
+
+  const el = h("div", { class: "placefield" }, input, list, status);
+  el.get = () => {
+    if (picked && picked.placeId) return { placeId: picked.placeId };
+    if (picked) return { label: picked.label, address: picked.address, lat: picked.lat, lon: picked.lon };
+    return input.value.trim() ? { label: input.value.trim() } : null;
+  };
   el.input = input;
-  el.get = () => ({ label: input.value, lat: picked && picked.lat, lon: picked && picked.lon });
-  el.setHidden = (v) => input.classList.toggle("hidden", v);
   return el;
 }
 
@@ -249,7 +315,7 @@ function rideCard(r) {
     else if (r.seatsLeft > 0) {
       buttons.push(
         h("button", { class: "primary", onclick: () => {
-          const contact = prompt("How can the driver reach you? (phone, WhatsApp, Telegram, ...)");
+          const contact = prompt("How can the driver find you? (phone number, or e.g. \"red cap at the Venetian taxi line\")", localStorage.getItem("contact") || "");
           if (contact) act(() => api(base + "/join", { method: "POST", body: { contact } }));
         } }, "Join"),
       );
@@ -262,7 +328,8 @@ function rideCard(r) {
     h("div", { class: "route" }, `${placeLabel(r.origin)} → ${placeLabel(r.destination)}`),
     (r.origin.lat != null || r.destination.lat != null) && h("div", { class: "muted" }, "Open in maps: pickup ", mapsLink(r.origin) || "n/a", " · dropoff ", mapsLink(r.destination) || "n/a"),
     h("div", { class: "muted" }, `${r.userName}${r.mine ? " (you)" : ""}${r.notes ? " · " + r.notes : ""}`),
-    r.contact && h("div", {}, "Contact: ", h("strong", {}, r.contact)),
+    r.createdAt && h("div", { class: "muted" }, `Posted ${ago(new Date(r.createdAt))} · disappears ${fmtTime(new Date(r.expiresAt))}`),
+    r.contact && h("div", {}, "How to find them: ", h("strong", {}, r.contact)),
     r.joins && r.joins.length > 0 && h("div", { class: "muted" }, "Joined: " + r.joins.map((j) => `${j.name} (${j.contact})`).join(", ")),
     h("div", { class: "row", style: "margin-top:8px" }, buttons),
     err);
@@ -297,20 +364,15 @@ function viewPost() {
   const type = h("div", { class: "seg" },
     ...[["offer", "I have a ride (offer seats)"], ["request", "I need a ride"]].map(([v, t], i) => h("label", {}, h("input", { type: "radio", name: "type", value: v, checked: i === 0 }), t)));
   const mode = h("div", { class: "seg" },
-    ...[["now", "Now"], ["in10", "Within 10 min"], ["scheduled", "Pick a time"]].map(([v, t], i) => h("label", {}, h("input", { type: "radio", name: "mode", value: v, checked: i === 0 }), t)));
-  const origin = placeSelect("p-origin", { other: true });
-  const dest = placeSelect("p-dest", { other: true });
-  if (state.places.length > 1) dest.selectedIndex = 1;
-  const originText = locationPicker({ hidden: true });
-  const destText = locationPicker({ hidden: true });
-  origin.onchange = () => originText.setHidden(origin.value !== "__other");
-  dest.onchange = () => destText.setHidden(dest.value !== "__other");
+    ...[["now", "Now"], ["in10", "Leaving soon"], ["scheduled", "Pick a time"]].map(([v, t], i) => h("label", {}, h("input", { type: "radio", name: "mode", value: v, checked: i === 0 }), t)));
+  const origin = placeField({ placeholder: "Pickup: hotel, venue or address", myLocation: true });
+  const dest = placeField({ placeholder: "Drop-off: hotel, venue or address" });
   const dt = h("input", { type: "datetime-local", class: "hidden" });
   mode.onchange = () => dt.classList.toggle("hidden", mode.querySelector("input:checked").value !== "scheduled");
   const seats = h("input", { type: "number", min: 1, max: 6, value: 3 });
-  const contact = h("input", { placeholder: "Phone / WhatsApp / Telegram", maxlength: 80, value: localStorage.getItem("contact") || "" });
+  const contact = h("input", { placeholder: "Phone number, or e.g. red cap at the Venetian taxi line", maxlength: 80, value: localStorage.getItem("contact") || "" });
   const notes = h("input", { placeholder: "e.g. Uber XL, split cost, 2 carry-ons", maxlength: 300 });
-  const place = (sel, txt) => (sel.value === "__other" ? txt.get() : { placeId: sel.value });
+  
   const submit = h("button", { class: "primary", onclick: async () => {
     msg.className = ""; msg.textContent = "";
     submit.disabled = true;
@@ -320,11 +382,12 @@ function viewPost() {
         type: type.querySelector("input:checked").value,
         mode: m,
         departAt: m === "scheduled" && dt.value ? new Date(dt.value).toISOString() : undefined,
-        origin: place(origin, originText), destination: place(dest, destText),
+        origin: origin.get(), destination: dest.get(),
         seats: Number(seats.value), contact: contact.value, notes: notes.value,
       } });
       localStorage.setItem("contact", contact.value);
-      state.tab = "mine";
+      if (type.querySelector("input:checked").value === "offer") askNotificationPermission();
+      go("mine");
       await refresh();
     } catch (e) {
       msg.className = "err"; msg.textContent = e.message;
@@ -332,11 +395,11 @@ function viewPost() {
   } }, "Post");
   return h("div", { class: "card" },
     h("label", {}, "What do you need?"), type,
-    h("label", {}, "From"), origin, originText,
-    h("label", {}, "To"), dest, destText,
+    h("label", {}, "From"), origin,
+    h("label", {}, "To"), dest,
     h("label", {}, "When"), mode, dt,
     h("label", {}, "Seats offered / people in your party"), seats,
-    h("label", {}, "How can people reach you?"), contact,
+    h("label", {}, "How to find me"), contact,
     h("label", {}, "Notes (optional)"), notes,
     h("div", { style: "margin-top:12px" }, submit), msg);
 }
@@ -354,7 +417,8 @@ function viewAdmin() {
   const es = f("Start", { type: "date" }), ee = f("End", { type: "date" });
   const pn = f("Place name");
   let pos = {};
-  const pa = locationPicker({ placeholder: "Search address (fills coordinates)", onPick: (x) => { pos = { lat: x.lat, lon: x.lon }; if (!pn.value) pn.value = x.title; } });
+  let addr = "";
+  const pa = placeField({ placeholder: "Search address (fills coordinates)", common: false, onPick: (x) => { pos = { lat: x.lat, lon: x.lon }; addr = x.address || x.label; if (!pn.value) pn.value = x.label; } });
   const pk = h("select", {}, ...["hotel", "venue", "airport", "other"].map((k) => h("option", { value: k }, k)));
   return h("div", {},
     h("div", { class: "card" }, h("strong", {}, "Events"),
@@ -368,7 +432,7 @@ function viewAdmin() {
       state.places.map((p) => h("div", { class: "row" }, h("span", { class: "grow" }, `${p.name} · ${p.address} [${p.kind}]`),
         h("button", { class: "danger", onclick: () => run(() => api(`/admin/events/${state.eventId}/places/${p.id}`, { method: "DELETE" })) }, "Remove"))),
       h("label", {}, "Add place"), pn, pa, pk,
-      h("div", { style: "margin-top:8px" }, h("button", { class: "primary", onclick: () => run(() => api(`/admin/events/${state.eventId}/places`, { method: "POST", body: { name: pn.value, address: pa.get().label, kind: pk.value, ...pos } })) }, "Add place"))),
+      h("div", { style: "margin-top:8px" }, h("button", { class: "primary", onclick: () => run(() => api(`/admin/events/${state.eventId}/places`, { method: "POST", body: { name: pn.value, address: addr || (pa.get() || {}).label, kind: pk.value, ...pos } })) }, "Add place"))),
     msg);
 }
 
@@ -381,22 +445,89 @@ function render() {
   const ev = currentEvent();
   const tabs = [["find", "Find rides"], ["post", "Post a ride"], ["mine", "My rides"]];
   if (state.isAdmin) tabs.push(["admin", "Admin"]);
+  if (state.tab === "admin" && !state.isAdmin) {
+    app.replaceChildren(h("div", { class: "card" }, h("p", {}, "You don't have access to the admin panel."), h("a", { href: "#find" }, "Back to rides")));
+    return;
+  }
   const picker = state.events.length > 1 && h("select", { onchange: async (e) => { state.eventId = e.target.value; await refresh(); } },
     state.events.map((x) => h("option", { value: x.id, selected: x.id === state.eventId }, x.name)));
   const views = { find: viewFind, post: viewPost, mine: viewMine, admin: viewAdmin };
   const focus = document.activeElement && document.activeElement.id;
-  app.replaceChildren(
+  app.replaceChildren(...[
     ev ? h("div", {}, h("strong", {}, ev.name), h("span", { class: "muted" }, ` · ${ev.city}`)) : h("p", { class: "muted" }, "No active events yet."),
     picker,
-    h("nav", {}, tabs.map(([k, t]) => h("button", { class: state.tab === k ? "on" : "", onclick: () => { state.tab = k; render(); } }, t))),
-    ev || state.tab === "admin" ? views[state.tab]() : null);
+    h("nav", {}, tabs.map(([k, t]) => h("button", { class: state.tab === k ? "on" : "", onclick: () => go(k) }, t))),
+    ev || state.tab === "admin" ? views[state.tab]() : null,
+  ].filter(Boolean));
   if (focus) { const el = document.getElementById(focus); if (el) el.focus(); }
+}
+
+// ---------- "someone joined your ride" popups ----------
+// Seen joins are kept in localStorage, so joins that happened while the app was closed
+// pop up on the next visit. While the app is open (also in a background tab) we poll.
+const SEEN_KEY = "seenJoins";
+
+function toast(text, onclick) {
+  let box = document.getElementById("toasts");
+  if (!box) document.body.append((box = h("div", { id: "toasts" })));
+  const t = h("div", { class: "toast", onclick: () => { t.remove(); if (onclick) onclick(); } }, text, h("div", { class: "muted" }, "Tap to view"));
+  box.append(t);
+  setTimeout(() => t.remove(), 15000);
+}
+
+function checkNewJoins() {
+  const seen = new Set(JSON.parse(localStorage.getItem(SEEN_KEY) || "[]"));
+  const current = [];
+  for (const r of state.rides) {
+    if (!r.mine || !r.joins) continue;
+    for (const j of r.joins) {
+      const key = `${r.id}|${j.name}|${j.contact}`;
+      current.push(key);
+      if (seen.has(key)) continue;
+      const msg = `${j.name} joined your ride ${r.origin.label} → ${r.destination.label}. How to find them: ${j.contact}`;
+      toast(msg, () => go("mine"));
+      if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
+        const n = new Notification("Someone joined your ride", { body: msg, tag: key });
+        n.onclick = () => { window.focus(); go("mine"); };
+      }
+    }
+  }
+  localStorage.setItem(SEEN_KEY, JSON.stringify(current));
+}
+
+// Ask once, after the user posts an offer (browsers want a user gesture).
+function askNotificationPermission() {
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
+}
+
+// Tabs live in the URL hash so the admin panel has a link (#admin).
+const TABS = ["find", "post", "mine", "admin"];
+function go(tab) {
+  if (location.hash !== "#" + tab) location.hash = tab; // triggers hashchange -> render
+  else render();
+}
+window.addEventListener("hashchange", () => {
+  const t = location.hash.slice(1);
+  state.tab = TABS.includes(t) ? t : "find";
+  render();
+});
+
+// Admin access is decided by the API, not by reading the token in the browser.
+// Every /api/admin/* call is also checked server-side, so the UI alone grants nothing.
+async function checkAdmin() {
+  try {
+    await api("/admin/me");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function refresh() {
   await loadEvents();
   await loadEventData();
   render();
+  checkNewJoins();
 }
 
 async function main() {
@@ -410,8 +541,14 @@ async function main() {
   }
   if (!tokens) return render();
   const c = claims();
-  state.isAdmin = String(c["cognito:groups"] || "").includes("admin");
-  who.replaceChildren(h("span", {}, c.email), h("button", { onclick: logout }, "Sign out"));
+  const t = location.hash.slice(1);
+  state.tab = TABS.includes(t) ? t : "find";
+  state.isAdmin = String(c["cognito:groups"] || "").includes("admin") && (await checkAdmin());
+  who.replaceChildren(...[
+    h("span", {}, c.email),
+    state.isAdmin && h("a", { href: "#admin", class: "hdr-link" }, "Admin panel"),
+    h("button", { onclick: logout }, "Sign out"),
+  ].filter(Boolean));
   try {
     await refresh();
   } catch (e) {
@@ -419,8 +556,13 @@ async function main() {
     return;
   }
   setInterval(() => {
-    // refresh rides in the background, but not while someone is typing in a form
-    if (state.tab === "find" || state.tab === "mine") loadEventData().then(render).catch(() => {});
-  }, 30000);
+    // Always poll so join popups arrive; only re-render list views so forms being typed in are left alone.
+    loadEventData()
+      .then(() => {
+        if (state.tab === "find" || state.tab === "mine") render();
+        checkNewJoins();
+      })
+      .catch(() => {});
+  }, 20000);
 }
 main();

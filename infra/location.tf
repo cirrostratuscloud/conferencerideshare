@@ -10,6 +10,9 @@ locals {
       "geo-maps:GetTile",
       "geo-maps:GetStaticMap",
       "geo-places:SearchText",
+      "geo-places:Suggest",
+      "geo-places:GetPlace",
+      "geo-places:ReverseGeocode",
     ]
     AllowResources = [
       "arn:aws:geo-maps:${data.aws_region.current.region}::provider/default",
@@ -56,4 +59,19 @@ resource "terraform_data" "location_key" {
 
 data "external" "location_key" {
   program = ["bash", "-c", "aws location describe-key --profile '${var.aws_profile}' --region '${data.aws_region.current.region}' --key-name '${terraform_data.location_key.output.name}' --query '{key: Key}' --output json"]
+}
+
+# Applies restriction changes to the existing key (keeps the key value stable).
+resource "terraform_data" "location_key_restrictions" {
+  triggers_replace = [local.location_restrictions]
+
+  provisioner "local-exec" {
+    command = "aws location update-key --profile \"$P\" --region \"$R\" --key-name \"$N\" --no-expiry --force-update --restrictions \"$X\" >/dev/null"
+    environment = {
+      P = var.aws_profile
+      R = data.aws_region.current.region
+      N = terraform_data.location_key.output.name
+      X = local.location_restrictions
+    }
+  }
 }

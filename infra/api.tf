@@ -1,3 +1,7 @@
+locals {
+  notify_from_address = "noreply@${var.domain_name}"
+}
+
 data "archive_file" "api" {
   type        = "zip"
   source_dir  = "${path.module}/../api"
@@ -41,6 +45,14 @@ resource "aws_iam_role_policy" "api" {
         ]
         Resource = aws_dynamodb_table.main.arn
       },
+      {
+        Effect   = "Allow"
+        Action   = "ses:SendEmail"
+        Resource = aws_sesv2_email_identity.main.arn
+        Condition = {
+          StringEquals = { "ses:FromAddress" = local.notify_from_address }
+        }
+      },
     ]
   })
 }
@@ -59,6 +71,8 @@ resource "aws_lambda_function" "api" {
   environment {
     variables = {
       TABLE_NAME = aws_dynamodb_table.main.name
+      FROM_EMAIL = "Conference Rideshare <${local.notify_from_address}>"
+      SITE_URL   = "https://${var.domain_name}/"
     }
   }
 
