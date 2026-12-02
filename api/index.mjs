@@ -68,6 +68,39 @@ function coord(lat, lon) {
   return { lat: la, lon: lo };
 }
 
+function timezone(v) {
+  const tz = str(v, "timezone", { max: 40 });
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+  } catch {
+    throw bad("unknown timezone (use e.g. America/Los_Angeles)");
+  }
+  return tz;
+}
+
+// Offset of `tz` from UTC at instant `ms`, in milliseconds.
+function tzOffset(ms, tz) {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    }).formatToParts(new Date(ms)).map((x) => [x.type, x.value]),
+  );
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(ms / 1000) * 1000;
+}
+
+// "2026-12-03T08:00" as wall-clock time in `tz` -> epoch ms.
+function zonedToUtc(local, tz) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(String(local ?? ""));
+  if (!m) throw bad("invalid departure time");
+  const wall = Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5]);
+  let t = wall - tzOffset(wall, tz);
+  t = wall - tzOffset(t, tz); // second pass settles DST transitions
+  return t;
+}
+
 const slug = (s) =>
   s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
 
@@ -230,7 +263,8 @@ async function createRide({ user, params, body }) {
   if (body.mode === "now") depart = now;
   else if (body.mode === "in10") depart = now + 10 * 60 * 1000;
   else if (body.mode === "scheduled") {
-    depart = Date.parse(body.departAt);
+    // Wall-clock time is interpreted in the event's timezone, not the browser's.
+    depart = body.departLocal ? zonedToUtc(body.departLocal, ev.timezone) : Date.parse(body.departAt);
     if (Number.isNaN(depart)) throw bad("invalid departure time");
     if (depart < now - 5 * 60 * 1000) throw bad("departure time is in the past");
     if (depart > now + MAX_AHEAD_MS) throw bad("departure time is too far ahead");
@@ -437,7 +471,7 @@ async function adminCreateEvent({ body }) {
     id,
     name,
     city: str(body.city, "city", { max: 60 }),
-    timezone: str(body.timezone ?? "America/Los_Angeles", "timezone", { max: 40 }),
+    timezone: timezone(body.timezone ?? "America/Los_Angeles"),
     startDate: str(body.startDate, "startDate", { max: 10 }),
     endDate: str(body.endDate, "endDate", { max: 10 }),
     active: true,
@@ -466,6 +500,11 @@ async function adminUpdateEvent({ params, body }) {
     sets.push("#a = :a");
     names["#a"] = "active";
     vals[":a"] = body.active;
+  }
+  if (body.timezone) {
+    sets.push("#tz = :tz");
+    names["#tz"] = "timezone";
+    vals[":tz"] = timezone(body.timezone);
   }
   if (body.name) {
     sets.push("#n = :n");

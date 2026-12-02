@@ -116,9 +116,18 @@ async function loadEventData() {
 }
 
 // ---------- formatting ----------
+// All times are shown in the event's timezone, whatever the device is set to.
+const eventTz = () => (currentEvent() && currentEvent().timezone) || undefined;
+const dayKey = (d) => d.toLocaleDateString("en-CA", { timeZone: eventTz() });
+
 function fmtTime(d) {
-  const today = new Date().toDateString() === d.toDateString();
-  return d.toLocaleString([], today ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const today = dayKey(new Date()) === dayKey(d);
+  return d.toLocaleString([], { timeZone: eventTz(), ...(today ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) });
+}
+
+function tzName() {
+  const p = new Intl.DateTimeFormat([], { timeZone: eventTz(), timeZoneName: "short" }).formatToParts(new Date());
+  return (p.find((x) => x.type === "timeZoneName") || {}).value || "";
 }
 
 function ago(d) {
@@ -350,7 +359,7 @@ function viewFind() {
     map.resize();
     const items = [];
     for (const p of state.places) if (p.lat != null) items.push({ key: "p" + p.id, lat: p.lat, lon: p.lon, cls: "place", popup: h("div", {}, h("strong", {}, p.name), h("div", {}, p.address)) });
-    for (const r of rides) if (r.origin.lat != null) items.push({ key: "r" + r.id, lat: r.origin.lat, lon: r.origin.lon, cls: r.type, popup: h("div", {}, h("strong", {}, r.type === "offer" ? "Offering" : "Looking"), h("div", {}, `${r.origin.label} → ${r.destination.label}`), h("div", {}, new Date(r.departAt).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }))) });
+    for (const r of rides) if (r.origin.lat != null) items.push({ key: "r" + r.id, lat: r.origin.lat, lon: r.origin.lon, cls: r.type, popup: h("div", {}, h("strong", {}, r.type === "offer" ? "Offering" : "Looking"), h("div", {}, `${r.origin.label} → ${r.destination.label}`), h("div", {}, fmtTime(new Date(r.departAt)))) });
     showMarkers(items);
   }, 0);
   return h("div", {},
@@ -367,8 +376,9 @@ function viewPost() {
     ...[["now", "Now"], ["in10", "Leaving soon"], ["scheduled", "Pick a time"]].map(([v, t], i) => h("label", {}, h("input", { type: "radio", name: "mode", value: v, checked: i === 0 }), t)));
   const origin = placeField({ placeholder: "Pickup: hotel, venue or address", myLocation: true });
   const dest = placeField({ placeholder: "Drop-off: hotel, venue or address" });
-  const dt = h("input", { type: "datetime-local", class: "hidden" });
-  mode.onchange = () => dt.classList.toggle("hidden", mode.querySelector("input:checked").value !== "scheduled");
+  const dt = h("input", { type: "datetime-local" });
+  const dtWrap = h("div", { class: "hidden" }, dt, h("div", { class: "muted" }, `${currentEvent().city} time (${tzName()})`));
+  mode.onchange = () => dtWrap.classList.toggle("hidden", mode.querySelector("input:checked").value !== "scheduled");
   const seats = h("input", { type: "number", min: 1, max: 6, value: 3 });
   const contact = h("input", { placeholder: "Phone number, or e.g. red cap at the Venetian taxi line", maxlength: 80, value: localStorage.getItem("contact") || "" });
   const notes = h("input", { placeholder: "e.g. Uber XL, split cost, 2 carry-ons", maxlength: 300 });
@@ -381,7 +391,7 @@ function viewPost() {
       await api(`/events/${state.eventId}/rides`, { method: "POST", body: {
         type: type.querySelector("input:checked").value,
         mode: m,
-        departAt: m === "scheduled" && dt.value ? new Date(dt.value).toISOString() : undefined,
+        departLocal: m === "scheduled" ? dt.value : undefined,
         origin: origin.get(), destination: dest.get(),
         seats: Number(seats.value), contact: contact.value, notes: notes.value,
       } });
@@ -397,7 +407,7 @@ function viewPost() {
     h("label", {}, "What do you need?"), type,
     h("label", {}, "From"), origin,
     h("label", {}, "To"), dest,
-    h("label", {}, "When"), mode, dt,
+    h("label", {}, "When"), mode, dtWrap,
     h("label", {}, "Seats offered / people in your party"), seats,
     h("label", {}, "How to find me"), contact,
     h("label", {}, "Notes (optional)"), notes,
