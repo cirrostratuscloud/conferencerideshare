@@ -1,11 +1,13 @@
-# Infrastructure (OpenTofu) is kept out of this repo
-infra/
-*.tf
-*.tfvars
-*.tfstate*
+# OpenTofu state, locks and local artifacts
+*.tfstate
+*.tfstate.*
 .terraform/
 .terraform.lock.hcl
-.build/
+.terraform.tfstate.lock.info
+*.tfplan
+tfplan
+*.tfvars
+infra/.build/
 
 # Generated at deploy time
 web/config.json

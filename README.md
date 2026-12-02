@@ -21,9 +21,23 @@ All serverless on AWS:
 - **SES** for sign-up and password-reset email.
 
 ```
-web/   static single-page app (no build step), MapLibre GL for the map
-api/   Lambda handler, AWS SDK v3 (provided by the Lambda runtime)
+web/    static single-page app (no build step), MapLibre GL for the map
+api/    Lambda handler, AWS SDK v3 (provided by the Lambda runtime)
+infra/  OpenTofu for everything above, plus seed data for the first event
 ```
+
+## Deploying
+
+Requires OpenTofu and the AWS CLI (the Location API key is managed through the CLI).
+Set `aws_profile`, `aws_account_id` and `domain_name` in `infra/variables.tf` (or with `-var`), then:
+
+    cd infra
+    tofu init
+    tofu apply
+
+The first apply creates the Route 53 hosted zone; delegate it from the parent zone (see the `name_servers` output) so the ACM certificate can validate.
+`tofu apply` also uploads `web/` and the Lambda code, so it is the deploy command for app changes too.
+SES starts in the sandbox: request production access, then keep `cognito_use_ses = true` (set it to `false` until then).
 
 `web/config.json` is generated at deploy time and contains `clientId`, `authDomain`, `region` and `mapKey`.
 
